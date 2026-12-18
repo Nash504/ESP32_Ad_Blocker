@@ -2,6 +2,8 @@
 #include <WiFiUdp.h>
 #include "secrets.h"
 #include <stdlib.h>
+#include <LittleFS.h>
+#include "bloom.h"
 // SSID of your network
 char ssid[] = USERNAME;
 // Password of your WPA Network
@@ -15,12 +17,10 @@ struct Slot {
   unsigned long startMs;
 };
 
-Slot room[SLOTS];
+uint8_t* board=nullptr;
+BloomFilter* bloom=nullptr;
 
-const char* blocked[] = {
-  "youtube.com",
-  "reddit.com", 
-};
+Slot room[SLOTS];
 
 char buffer[512];
 IPAddress upstream(1, 1, 1, 1);
@@ -36,7 +36,9 @@ const uint8_t blocked_answer[16] = {
   0x00, 0x00, 0x00, 0x00
 };
 
-
+uint32_t get32(const uint8_t* p) {
+  return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
 const uint8_t blocked_answer_QA[28] = {
   0xC0, 0x0C,
@@ -60,24 +62,80 @@ int Free_slot()
 }
 
 bool verify_domain(char* query) {
-  int blocked_size = sizeof(blocked) / sizeof(blocked[0]);
-  int query_len = strlen(query);
-  for (int i = 0; i < blocked_size; ++i) {
-    int blocked_len = strlen(blocked[i]);
-    if (query_len - blocked_len >= 0) {
-      char* tail = query + (query_len - blocked_len);
-      if (strcmp(tail, blocked[i]) == 0) {
-        if (query_len == blocked_len || *(tail - 1) == '.') {
-          return true;
-        }
-      }
-    }
+  if(bloom==nullptr)
+  {
+    return false;
   }
+  while(strchr(query,'.')!=nullptr)
+  {
+    if(bloom->maybe(query))
+    {
+      return true;
+    }
+    query=strchr(query,'.')+1;
+  }
+ 
   return false;
 }
 
 void setup() {
-  Serial.begin(115200);
+    Serial.begin(115200);
+  if (!LittleFS.begin()) {
+    Serial.println("LittleFS failed");
+    return;
+  }
+  File f = LittleFS.open("/bloom.bin", "r");
+  if (!f) {
+    Serial.println("bloom.bin missing");
+    return;
+  }
+  uint8_t h[21];
+  if (f.read(h, 21) != 21) {
+    Serial.println("short header");
+    return;
+  }
+  if (memcmp(h, "BLM1", 4) != 0) {
+    Serial.println("bad magic");
+    return;
+  }
+  uint32_t sizeBits = get32(h + 5);
+  uint32_t numBytes = (sizeBits + 7) / 8;
+  if (f.size() != 21 + numBytes) {
+    Serial.println("file damaged");
+    return;
+  }
+  Serial.println(h[4]);
+  Serial.println(sizeBits);
+  Serial.println(get32(h + 9));
+  Serial.println(get32(h + 13));
+  Serial.println(get32(h + 17));
+  Serial.println(numBytes);
+ 
+
+
+
+
+  Serial.println(ESP.getFreeHeap());
+  Serial.println(ESP.getMaxAllocHeap());
+  board = (uint8_t*)malloc(numBytes);
+  if (board == nullptr) {
+    Serial.println("malloc failed");
+    return;
+  }
+  if (f.read(board, numBytes) != numBytes) {
+    Serial.println("board read failed");
+    return;
+  }
+  f.close();
+  bloom = new BloomFilter(board, sizeBits, h[4]);
+  Serial.println(ESP.getFreeHeap());
+  Serial.println(bloom->maybe("olx.house-2023.sbs"));
+  Serial.println(bloom->maybe("www.dfynecat.it.com"));
+
+IPAddress ip(192, 168, 1, 250);
+IPAddress gw(192, 168, 1, 1);
+IPAddress mask(255, 255, 255, 0);
+WiFi.config(ip, gw, mask, IPAddress(1, 1, 1, 1));
   WiFi.begin(ssid, pass);
 
   while (WiFi.status() != WL_CONNECTED) {
@@ -88,6 +146,8 @@ void setup() {
   Serial.println("Connected to " + WiFi.localIP().toString());
   udp.begin(PORT);
   Serial.println("Listening on Port: " + String(PORT));
+  Serial.println(WiFi.gatewayIP());
+
 }
 
 void loop() {
